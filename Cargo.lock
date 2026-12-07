@@ -167,6 +167,7 @@ dependencies = [
  "pyla-ir",
  "pyla-transform",
  "pyla-validate",
+ "serde",
 ]
 
 [[package]]
@@ -190,6 +191,7 @@ version = "0.1.0"
 dependencies = [
  "pyla-ir",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

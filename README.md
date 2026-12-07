@@ -59,9 +59,12 @@ Plan a migration without modifying the source:
 cargo run -p pyla -- migrate ./project --to python
 ```
 
-Generate artifacts in a separate directory:
+Preview, then generate a typed, buildable project in a separate directory
+(mirrored layout, `Cargo.toml`/`pyproject.toml`/`CMakeLists.txt`, and a
+`MIGRATION.md` porting checklist):
 
 ```bash
+cargo run -p pyla -- migrate ./project --to rust --output /tmp/pyla-migration --dry-run
 cargo run -p pyla -- migrate ./project \
   --to rust \
   --output /tmp/pyla-migration \
@@ -88,6 +91,25 @@ Use compiler validation and differential cases:
 ```bash
 cargo run -p pyla -- compare cases.json --json
 ```
+
+## Refactoring
+
+Refactors run across the whole project as one atomic change set. Preview them,
+apply them with validation, and undo them:
+
+```bash
+cargo run -p pyla -- refactor rename area square ./project --dry-run
+cargo run -p pyla -- refactor rename area square ./project            # validate, keep or roll back
+cargo run -p pyla -- refactor rename area square ./project \
+  --worktree /tmp/pyla-rename --branch pyla/rename-area                # never touches the checkout
+cargo run -p pyla -- refactor move slow src/a.py src/b.py --path ./project --dry-run
+cargo run -p pyla -- history --project ./project
+cargo run -p pyla -- undo <changeset-id> --project ./project
+```
+
+Comments and strings are never rewritten, and name collisions are refused. If
+any file changed since planning, the whole change set is rejected before a byte
+is written. See [context/cli.md](context/cli.md) for the full workflow.
 
 ## Safe autonomous work
 
@@ -127,7 +149,7 @@ source
 | `pyla-ir` | Shared program, function, type, and source-location model |
 | `pyla-frontend` | Language adapters, registry, parsing, diagnostics |
 | `pyla-analysis` | Deterministic recursive codebase analysis |
-| `pyla-transform` | Plans, candidates, patches, transactions, worktrees |
+| `pyla-transform` | Change sets, refactor rules, migration rendering, history, worktrees |
 | `pyla-validate` | Native tool detection and validation |
 | `pyla-core` | Public orchestration API |
 | `pyla` | Typed command-line interface |

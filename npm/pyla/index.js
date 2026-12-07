@@ -44,7 +44,37 @@ function analyze(path, options) {
 function migrate(path, to, options = {}) {
   const args = ["migrate", path, "--to", to];
   if (options.output) args.push("--output", options.output);
+  if (options.output && options.dryRun) args.push("--dry-run");
   return run(args, options);
+}
+
+function applyArgs(options) {
+  const args = [];
+  if (options.dryRun) args.push("--dry-run");
+  if (options.validate) args.push("--validate", options.validate);
+  if (options.noValidate) args.push("--no-validate");
+  if (options.worktree) args.push("--worktree", options.worktree, "--branch", options.branch);
+  return args;
+}
+
+function refactorRename(from, to, path = ".", options = {}) {
+  const args = ["refactor", "rename", from, to, path];
+  if (options.language) args.push("--language", options.language);
+  return run([...args, ...applyArgs(options)], options);
+}
+
+function refactorMove(name, fromFile, toFile, path = ".", options = {}) {
+  const args = ["refactor", "move", name, fromFile, toFile, "--path", path];
+  if (options.approve) args.push("--approve");
+  return run([...args, ...applyArgs(options)], options);
+}
+
+function history(project = ".", options) {
+  return run(["history", "--project", project], options);
+}
+
+function undo(id, project = ".", options) {
+  return run(["undo", id, "--project", project], options);
 }
 
 function validate(path, language, options) {
@@ -73,4 +103,8 @@ module.exports = {
   optimize,
   compare,
   worktree,
+  refactorRename,
+  refactorMove,
+  history,
+  undo,
 };

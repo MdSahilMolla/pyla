@@ -51,11 +51,13 @@ server.registerTool(
       path: z.string(),
       to: z.enum(["rust", "python", "cpp"]),
       output: z.string().optional().describe("Separate output directory; omit for planning only"),
+      dryRun: z.boolean().optional().describe("With output: list files that would be created, write nothing"),
     },
   },
-  async ({ path, to, output }) => {
+  async ({ path, to, output, dryRun }) => {
     const args = ["migrate", path, "--to", to];
     if (output) args.push("--output", output);
+    if (output && dryRun) args.push("--dry-run");
     return textResult(invoke(args));
   },
 );
@@ -109,6 +111,91 @@ server.registerTool(
     }
     return textResult(invoke(args));
   },
+);
+
+const applySchema = {
+  dryRun: z
+    .boolean()
+    .default(true)
+    .describe("Preview the diff only (default). Set false to apply atomically."),
+  validate: z
+    .enum(["rust", "python", "cpp"])
+    .optional()
+    .describe("Toolchain that must pass before the change is kept (default: inferred)"),
+  noValidate: z.boolean().optional().describe("Keep the change without running a toolchain"),
+  worktree: z.string().optional().describe("Apply in a new git worktree at this path"),
+  branch: z.string().optional().describe("Branch to create for worktree"),
+};
+
+function applyArgs({ dryRun, validate, noValidate, worktree, branch }) {
+  const args = [];
+  if (dryRun) args.push("--dry-run");
+  if (validate) args.push("--validate", validate);
+  if (noValidate) args.push("--no-validate");
+  if (worktree || branch) {
+    if (!worktree || !branch) throw new Error("worktree and branch must be given together");
+    args.push("--worktree", worktree, "--branch", branch);
+  }
+  return args;
+}
+
+server.registerTool(
+  "pyla_refactor_rename",
+  {
+    description:
+      "Rename a function and all references across a project as one atomic change set. Skips comments/strings, refuses name collisions, rolls back if validation fails, and records an undoable history entry.",
+    inputSchema: {
+      from: z.string(),
+      to: z.string(),
+      path: z.string().default(".").describe("Project root"),
+      language: z.enum(["rust", "python", "cpp"]).optional(),
+      ...applySchema,
+    },
+  },
+  async ({ from, to, path, language, ...rest }) => {
+    const args = ["refactor", "rename", from, to, path];
+    if (language) args.push("--language", language);
+    return textResult(invoke([...args, ...applyArgs(rest)]));
+  },
+);
+
+server.registerTool(
+  "pyla_refactor_move",
+  {
+    description:
+      "Move a function to another file of the same language. Does not update imports, so applying requires approve: true after reviewing the dry-run diff.",
+    inputSchema: {
+      name: z.string(),
+      fromFile: z.string(),
+      toFile: z.string(),
+      path: z.string().default(".").describe("Project root"),
+      approve: z.boolean().optional(),
+      ...applySchema,
+    },
+  },
+  async ({ name, fromFile, toFile, path, approve, ...rest }) => {
+    const args = ["refactor", "move", name, fromFile, toFile, "--path", path];
+    if (approve) args.push("--approve");
+    return textResult(invoke([...args, ...applyArgs(rest)]));
+  },
+);
+
+server.registerTool(
+  "pyla_history",
+  {
+    description: "List recorded change sets (applied, rejected, undone) and per-rule statistics.",
+    inputSchema: { project: z.string().default(".") },
+  },
+  async ({ project }) => textResult(invoke(["history", "--project", project])),
+);
+
+server.registerTool(
+  "pyla_undo",
+  {
+    description: "Revert a recorded change set. Refuses if any of its files changed afterwards.",
+    inputSchema: { id: z.string(), project: z.string().default(".") },
+  },
+  async ({ id, project }) => textResult(invoke(["undo", id, "--project", project])),
 );
 
 await server.connect(new StdioServerTransport());

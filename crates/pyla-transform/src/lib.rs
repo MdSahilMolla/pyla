@@ -2,11 +2,19 @@ use pyla_ir::Program;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt, fs, io,
+    fmt, io,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
+
+mod changeset;
+mod diff;
+pub mod history;
+pub mod migrate;
+pub mod refactor;
+
+pub use changeset::{AppliedFile, ChangeSet, ChangeSetTransaction, FileChange};
+pub use diff::unified_diff;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
@@ -61,6 +69,17 @@ impl Worktree {
         run_git(&self.path, &["status", "--short", "--branch"])
     }
 
+    /// Removes the worktree and deletes its branch. Use only for worktrees PYLA created.
+    pub fn discard(self) -> Result<(), WorktreeError> {
+        let repository = self.repository.clone();
+        let branch = self.branch.clone();
+        self.remove()?;
+        if !branch.is_empty() {
+            run_git(&repository, &["branch", "-D", branch.as_str()])?;
+        }
+        Ok(())
+    }
+
     pub fn remove(self) -> Result<(), WorktreeError> {
         let path_arg = self.path.to_string_lossy().into_owned();
         run_git(
@@ -104,6 +123,9 @@ pub enum PatchError {
     Conflict { path: PathBuf },
     Write { path: PathBuf, source: io::Error },
     Rollback { path: PathBuf, source: io::Error },
+    AlreadyExists { path: PathBuf },
+    Duplicate { path: PathBuf },
+    OutsideRoot { path: PathBuf },
 }
 
 impl fmt::Display for PatchError {
@@ -118,6 +140,19 @@ impl fmt::Display for PatchError {
             }
             Self::Rollback { path, source } => {
                 write!(f, "cannot roll back {}: {source}", path.display())
+            }
+            Self::AlreadyExists { path } => {
+                write!(f, "refusing to overwrite existing file: {}", path.display())
+            }
+            Self::Duplicate { path } => {
+                write!(
+                    f,
+                    "change set touches the same file twice: {}",
+                    path.display()
+                )
+            }
+            Self::OutsideRoot { path } => {
+                write!(f, "path is outside the change set root: {}", path.display())
             }
         }
     }
@@ -146,112 +181,40 @@ impl Patch {
         }
     }
 
-    /// Applies a whole-file patch atomically, retaining a sibling snapshot until the write succeeds.
+    /// Applies a whole-file patch atomically (temp file + rename). The source hash is
+    /// re-checked first so a concurrent edit is reported as a conflict, never overwritten.
     pub fn apply(&self) -> Result<(), PatchError> {
-        let current = fs::read(&self.file).map_err(|source| PatchError::Read {
-            path: self.file.clone(),
-            source,
-        })?;
-        if source_hash(&current) != self.expected_source_hash {
-            return Err(PatchError::Conflict {
-                path: self.file.clone(),
-            });
-        }
-        let snapshot = snapshot_path(&self.file);
-        fs::copy(&self.file, &snapshot).map_err(|source| PatchError::Write {
-            path: self.file.clone(),
-            source,
-        })?;
-        let temporary = self.file.with_extension(format!(
-            "{}pyla-{}",
-            self.file
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!("{e}."))
-                .unwrap_or_default(),
-            process_id()
-        ));
-        let result = (|| {
-            fs::write(&temporary, self.replacement.as_bytes()).map_err(|source| {
-                PatchError::Write {
-                    path: self.file.clone(),
-                    source,
-                }
-            })?;
-            fs::rename(&temporary, &self.file).map_err(|source| PatchError::Write {
-                path: self.file.clone(),
-                source,
-            })
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&temporary);
-            fs::copy(&snapshot, &self.file).map_err(|source| PatchError::Rollback {
-                path: self.file.clone(),
-                source,
-            })?;
-            let _ = fs::remove_file(&snapshot);
-            return Err(error);
-        }
-        fs::remove_file(snapshot).map_err(|source| PatchError::Write {
-            path: self.file.clone(),
-            source,
-        })
+        self.begin_transaction()?.commit();
+        Ok(())
     }
 
+    /// Applies the patch and returns a transaction. Dropping the transaction without
+    /// calling `commit` restores the original file.
     pub fn begin_transaction(&self) -> Result<PatchTransaction, PatchError> {
-        let original = fs::read(&self.file).map_err(|source| PatchError::Read {
-            path: self.file.clone(),
-            source,
-        })?;
-        if source_hash(&original) != self.expected_source_hash {
-            return Err(PatchError::Conflict {
-                path: self.file.clone(),
-            });
-        }
-        fs::write(&self.file, self.replacement.as_bytes()).map_err(|source| PatchError::Write {
-            path: self.file.clone(),
-            source,
-        })?;
+        let changeset = ChangeSet::new(
+            "PYLA-PATCH",
+            self.description.clone(),
+            vec![FileChange::Edit(self.clone())],
+        );
         Ok(PatchTransaction {
-            file: self.file.clone(),
-            original,
-            committed: false,
+            inner: changeset.begin()?,
         })
     }
 }
 
+/// Single-file transaction kept for API compatibility; backed by [`ChangeSetTransaction`].
 pub struct PatchTransaction {
-    file: PathBuf,
-    original: Vec<u8>,
-    committed: bool,
+    inner: ChangeSetTransaction,
 }
 
 impl PatchTransaction {
-    pub fn commit(mut self) {
-        self.committed = true;
+    pub fn commit(self) {
+        self.inner.commit();
     }
 
     pub fn rollback(self) -> Result<(), PatchError> {
-        if self.committed {
-            return Ok(());
-        }
-        fs::write(&self.file, &self.original).map_err(|source| PatchError::Rollback {
-            path: self.file,
-            source,
-        })
+        self.inner.rollback()
     }
-}
-
-fn process_id() -> u32 {
-    std::process::id()
-}
-
-fn snapshot_path(path: &Path) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    PathBuf::from(format!("{}.pyla-backup-{stamp}", path.display()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +265,9 @@ pub struct MigrationPlan {
     pub steps: Vec<String>,
     pub candidates: Vec<Candidate>,
     pub semantic_fidelity: SemanticFidelity,
+    /// Full signatures (parameters, types, owners) used to render typed stubs.
+    #[serde(default)]
+    pub signatures: Vec<pyla_ir::Function>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,32 +276,9 @@ pub enum SemanticFidelity {
     PatternVerified,
 }
 
+/// Renders the target-language module for one plan (typed stubs grouped by owner).
 pub fn render_stub(plan: &MigrationPlan) -> String {
-    match plan.to.to_ascii_lowercase().as_str() {
-        "python" | "py" => plan
-            .functions
-            .iter()
-            .map(|name| format!("def {name}(*args, **kwargs):\n    raise NotImplementedError\n"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        "rust" | "rs" => plan
-            .functions
-            .iter()
-            .map(|name| format!("pub fn {name}() {{\n    todo!()\n}}\n"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        "cpp" | "c++" | "c" => plan
-            .functions
-            .iter()
-            .map(|name| format!("void {name}() {{\n    // TODO: migrate implementation\n}}\n"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => plan
-            .functions
-            .iter()
-            .map(|name| format!("// TODO: migrate {name}\n"))
-            .collect(),
-    }
+    migrate::render_module(plan)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,6 +353,7 @@ impl MigrationPlan {
             to: target.into(),
             source: program.source.file.clone(),
             functions,
+            signatures: program.functions().cloned().collect(),
             steps,
             candidates,
             semantic_fidelity,

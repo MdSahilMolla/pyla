@@ -1,10 +1,9 @@
 use pyla_frontend::{Diagnostic, Registry, Severity};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+mod walk;
+pub use walk::{walk_sources, DEFAULT_SKIPPED_DIRS};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
@@ -35,16 +34,8 @@ impl AnalysisReport {
 }
 
 pub fn analyze_path(root: &Path, registry: &Registry) -> io::Result<AnalysisReport> {
-    if !root.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("path does not exist: {}", root.display()),
-        ));
-    }
     let mut report = AnalysisReport::default();
-    let mut files = Vec::new();
-    collect_files(root, &mut files)?;
-    for path in files {
+    for path in walk_sources(root)? {
         let Some(adapter) = registry.adapter_for(&path) else {
             continue;
         };
@@ -62,22 +53,4 @@ pub fn analyze_path(root: &Path, registry: &Registry) -> io::Result<AnalysisRepo
             .extend(adapter.analyze(&source, &program));
     }
     Ok(report)
-}
-
-fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    if path.is_file() {
-        files.push(path.to_path_buf());
-        return Ok(());
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-        if child.is_dir() {
-            collect_files(&child, files)?;
-        } else {
-            files.push(child);
-        }
-    }
-    files.sort();
-    Ok(())
 }

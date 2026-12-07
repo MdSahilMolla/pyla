@@ -1,5 +1,9 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pyla_core::Engine;
+use pyla_core::{infer_language, Engine, Validation};
+use pyla_transform::{
+    refactor::{MoveFunction, RefactorPlan, RefactorRule, RenameSymbol},
+    Safety,
+};
 use pyla_validate::Language;
 use std::{
     path::{Path, PathBuf},
@@ -22,12 +26,34 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Analyze(PathCommand),
+    /// Plan a migration, or generate a typed project skeleton with --output
     Migrate {
         path: PathBuf,
         #[arg(long, default_value = "rust")]
         to: String,
+        /// Directory to write the migrated project into (must be outside the source tree)
         #[arg(long)]
         output: Option<PathBuf>,
+        /// With --output: list the files that would be created and write nothing
+        #[arg(long, requires = "output")]
+        dry_run: bool,
+    },
+    /// Project-wide refactorings applied as one atomic, validated, undoable change
+    Refactor {
+        #[command(subcommand)]
+        command: RefactorCommand,
+    },
+    /// Show applied, rejected and undone change sets and per-rule statistics
+    History {
+        /// Project whose `.pyla/history.json` to read
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Revert a recorded change set (refuses if its files changed since)
+    Undo {
+        id: String,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
     },
     Validate {
         path: PathBuf,
@@ -40,6 +66,55 @@ enum Command {
         #[command(subcommand)]
         command: WorktreeCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum RefactorCommand {
+    /// Rename a function and every reference to it across the project
+    Rename {
+        from: String,
+        to: String,
+        /// Project root to scan
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Restrict to one language when the name exists in several
+        #[arg(long, value_enum)]
+        language: Option<LanguageArg>,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Move a function definition to another file of the same language
+    Move {
+        name: String,
+        from_file: PathBuf,
+        to_file: PathBuf,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Required to apply: moves do not update imports or call-site paths
+        #[arg(long)]
+        approve: bool,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ApplyArgs {
+    /// Print the diff and warnings; change nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Toolchain to validate with (default: inferred from the changed files)
+    #[arg(long, value_enum)]
+    validate: Option<LanguageArg>,
+    /// Keep the change without running a toolchain
+    #[arg(long, conflicts_with = "validate")]
+    no_validate: bool,
+    /// Apply in a new git worktree at this path instead of the working tree
+    #[arg(long, requires = "branch")]
+    worktree: Option<PathBuf>,
+    /// Branch to create for --worktree
+    #[arg(long, requires = "worktree")]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -86,7 +161,15 @@ fn main() -> ExitCode {
     let json = cli.json;
     match cli.command {
         Command::Analyze(command) => run_analyze(&command.path, json),
-        Command::Migrate { path, to, output } => run_migrate(&path, &to, output.as_deref(), json),
+        Command::Migrate {
+            path,
+            to,
+            output,
+            dry_run,
+        } => run_migrate(&path, &to, output.as_deref(), dry_run, json),
+        Command::Refactor { command } => run_refactor(command, json),
+        Command::History { project } => run_history(&project, json),
+        Command::Undo { id, project } => run_undo(&id, &project, json),
         Command::Validate { path, language } => run_validate(&path, language.into(), json),
         Command::Optimize(command) => run_optimize(&command.path, json),
         Command::Compare(command) => run_compare(&command.path, json),
@@ -211,8 +294,251 @@ fn run_validate(path: &Path, language: Language, json: bool) -> ExitCode {
     }
 }
 
-fn run_migrate(path: &Path, target: &str, output: Option<&Path>, json: bool) -> ExitCode {
+fn fail(error: impl std::fmt::Display) -> ExitCode {
+    eprintln!("pyla: {error}");
+    ExitCode::from(1)
+}
+
+fn run_refactor(command: RefactorCommand, json: bool) -> ExitCode {
+    let (rule, path, apply, approved): (Box<dyn RefactorRule>, PathBuf, ApplyArgs, bool) =
+        match command {
+            RefactorCommand::Rename {
+                from,
+                to,
+                path,
+                language,
+                apply,
+            } => (
+                Box::new(RenameSymbol {
+                    from,
+                    to,
+                    language: language.map(|language| {
+                        match language {
+                            LanguageArg::Rust => "Rust",
+                            LanguageArg::Python => "Python",
+                            LanguageArg::Cpp => "C++",
+                        }
+                        .to_string()
+                    }),
+                }),
+                path,
+                apply,
+                true,
+            ),
+            RefactorCommand::Move {
+                name,
+                from_file,
+                to_file,
+                path,
+                approve,
+                apply,
+            } => {
+                let absolute = |file: PathBuf| std::path::absolute(&file).unwrap_or(file);
+                let canonical =
+                    |file: PathBuf| file.canonicalize().unwrap_or_else(|_| absolute(file));
+                let to_file = match to_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(parent) => parent
+                        .canonicalize()
+                        .map(|dir| dir.join(to_file.file_name().unwrap_or_default()))
+                        .unwrap_or_else(|_| absolute(to_file.clone())),
+                    None => absolute(to_file),
+                };
+                (
+                    Box::new(MoveFunction {
+                        name,
+                        from_file: canonical(from_file),
+                        to_file,
+                    }),
+                    path,
+                    apply,
+                    approve,
+                )
+            }
+        };
     let engine = Engine::default();
+    let plan = match engine.plan_refactor(rule.as_ref(), &path) {
+        Ok(plan) => plan,
+        Err(error) => return fail(error),
+    };
+    if plan.changeset.is_empty() {
+        return fail("nothing to change");
+    }
+    let diff = match plan.changeset.diff() {
+        Ok(diff) => diff,
+        Err(error) => return fail(error),
+    };
+    if apply.dry_run {
+        return print_plan(&plan, &diff, json);
+    }
+    if plan.safety == Safety::RequiresApproval && !approved {
+        print_plan(&plan, &diff, json);
+        return fail("this refactor requires review; re-run with --approve to apply");
+    }
+    let validation = if apply.no_validate {
+        Validation::Skip
+    } else {
+        match apply
+            .validate
+            .map(Language::from)
+            .or_else(|| infer_language(&plan.changeset))
+        {
+            Some(language) => Validation::Required(language),
+            None => return fail("cannot infer a toolchain; pass --validate or --no-validate"),
+        }
+    };
+    let project = match path.canonicalize() {
+        Ok(project) => project,
+        Err(error) => return fail(error),
+    };
+    let result = match (&apply.worktree, &apply.branch) {
+        (Some(worktree), Some(branch)) => {
+            engine.apply_in_worktree(&plan.changeset, &project, worktree, branch, validation)
+        }
+        _ => engine.apply_changeset(&plan.changeset, &project, validation, &project),
+    };
+    match result {
+        Ok(report) if json => print_json(&report, false),
+        Ok(report) => {
+            for warning in &plan.warnings {
+                eprintln!("warning: {warning}");
+            }
+            println!(
+                "Applied {} ({} occurrence(s) in {} file(s)): {}",
+                report.changeset_id,
+                plan.occurrences,
+                report.files.len(),
+                report.description
+            );
+            match (&report.validation, &report.worktree) {
+                (Some(validation), _) => println!("Validated with {}.", validation.tool),
+                (None, _) => println!("Validation skipped."),
+            }
+            if let Some(worktree) = &report.worktree {
+                println!(
+                    "Changes are in worktree {} on branch {}. Review, commit and merge there.",
+                    worktree.path.display(),
+                    worktree.branch
+                );
+            } else {
+                println!(
+                    "Undo with: pyla undo {} --project {}",
+                    report.changeset_id,
+                    project.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+fn print_plan(plan: &RefactorPlan, diff: &str, json: bool) -> ExitCode {
+    if json {
+        return print_json(
+            &serde_json::json!({
+                "changeset": plan.changeset,
+                "safety": plan.safety,
+                "occurrences": plan.occurrences,
+                "warnings": plan.warnings,
+                "diff": diff,
+            }),
+            false,
+        );
+    }
+    print!("{diff}");
+    for warning in &plan.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!(
+        "\n{}: {} occurrence(s) in {} file(s), safety {:?}. Dry run: no files changed.",
+        plan.changeset.id,
+        plan.occurrences,
+        plan.changeset.changes.len(),
+        plan.safety
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_history(project: &Path, json: bool) -> ExitCode {
+    let history = match Engine::default().history(project) {
+        Ok(history) => history,
+        Err(error) => return fail(error),
+    };
+    if json {
+        return print_json(&history, false);
+    }
+    if history.entries.is_empty() {
+        println!(
+            "No change sets recorded in {}.",
+            project.join(".pyla").display()
+        );
+    }
+    for entry in &history.entries {
+        println!(
+            "{}  {:<22} {:?}  {} ({} file(s))",
+            entry.id,
+            entry.rule_id,
+            entry.outcome,
+            entry.description,
+            entry.files.len()
+        );
+    }
+    if !history.rule_stats.is_empty() {
+        println!("\nRule statistics:");
+        for (rule, stats) in &history.rule_stats {
+            println!(
+                "  {rule}: {} attempt(s), {} kept, {} rejected ({}% success)",
+                stats.attempts,
+                stats.successes,
+                stats.failures,
+                stats.success_rate_percent()
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_undo(id: &str, project: &Path, json: bool) -> ExitCode {
+    match Engine::default().undo(id, project) {
+        Ok(report) if json => print_json(&report, false),
+        Ok(report) => {
+            println!("Reverted {id} ({} file(s)).", report.files.len());
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+fn run_migrate(
+    path: &Path,
+    target: &str,
+    output: Option<&Path>,
+    dry_run: bool,
+    json: bool,
+) -> ExitCode {
+    let engine = Engine::default();
+    if let (Some(output), true) = (output, dry_run) {
+        return match engine.migration_changeset(path, target, output) {
+            Ok(changeset) => {
+                if let Err(error) = changeset.preflight() {
+                    return fail(error);
+                }
+                let files: Vec<_> = changeset.paths().map(Path::to_path_buf).collect();
+                if json {
+                    return print_json(
+                        &serde_json::json!({"dry_run": true, "files": files}),
+                        false,
+                    );
+                }
+                for file in files {
+                    println!("Would create {}", file.display());
+                }
+                println!("Dry run: no files written.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(error),
+        };
+    }
     if let Some(output) = output {
         return match engine.generate_migration(path, target, output) {
             Ok(files) if json => print_json(&files, false),

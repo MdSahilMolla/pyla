@@ -28,6 +28,9 @@ pub struct Parameter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
+    /// Owning class/struct/namespace for methods (e.g. `Account` for `Account::owner`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub parameters: Vec<Parameter>,
     pub return_type: TypeKind,
     pub location: SourceLocation,

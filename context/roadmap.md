@@ -14,6 +14,14 @@
 - Git worktree create/status/remove
 - Rule success/failure statistics
 - Differential output verification
+- Signature-aware frontends (params, types, owners, multi-line) for all languages
+- Atomic multi-file change sets with preflight hash checks, diff preview and
+  automatic rollback
+- Refactor rules: project-wide `rename` and `move` (function)
+- Validate-then-keep pipeline in place or in an isolated worktree branch
+- Persistent history and rule statistics (`.pyla/history.json`) with `undo`
+- Typed migration output: mirrored layout, project skeleton, `MIGRATION.md`
+- Ignore-aware source walker (`.gitignore`, build and dependency dirs)
 
 ## Next milestones
 
@@ -23,8 +31,10 @@
    differential tests, and rollback tests.
 3. Add sandboxed validators with timeouts, memory limits, network policy, and
    explicit trust configuration.
-4. Add transformation history and rule statistics persistence in JSON.
-5. Add dependency/API mapping for Python, Rust, and C++ migrations.
+4. Run project tests (not only compile checks) and differential cases as part of
+   the validate-then-keep pipeline.
+5. Extend dependency/API mapping beyond scalar types for Python, Rust, and C++
+   migrations, and update imports in `move`.
 6. Add LSP and library APIs.
 7. Add C++ bindings through a stable C ABI.
 

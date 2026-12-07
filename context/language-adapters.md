@@ -17,13 +17,23 @@ pub trait LanguageAdapter: Send + Sync {
 - C/C++: `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`
 - Python: `.py`, `.pyw`
 
-The current parsers are intentionally lightweight structural frontends. The
-C++ adapter extracts qualified function and method names, parameter names, and
-common scalar return/parameter types while ignoring common control-flow calls.
-They extract structure and basic diagnostics; they are not substitutes for
-rustc, Clang, or Python's full AST in complex transformations. C++ templates,
-macros, overload resolution, and dependent types still require a future
-Clang-based adapter.
+The current parsers are intentionally lightweight structural frontends
+(`crates/pyla-frontend/src/signatures.rs`). All three adapters extract:
+
+- function and method names, with the owning type in `Function::owner`
+  (Rust `impl` blocks, C++ classes and `Owner::name` definitions, Python classes);
+- parameter names and types, and the return type, mapped to `TypeKind`
+  (`rust_type_kind`, `cpp_type_kind`, `python_type_kind`; anything unrecognized
+  becomes `Custom` or `Unknown`);
+- signatures that span several lines, with the source line range in `location`.
+
+Rust drops `self` receivers; Python drops `self`/`cls` on methods and strips
+`*`/`**`. C++ skips declarations ending in `;`, call sites, control-flow
+keywords, destructors and operators.
+
+They are not substitutes for rustc, Clang, or Python's full AST. C++ templates,
+macros, overload resolution, and dependent types still need a future
+Clang-based (or tree-sitter) adapter behind the same trait.
 
 ## Adding an adapter
 

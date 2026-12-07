@@ -10,3 +10,4 @@ pyla-frontend.workspace = true
 pyla-ir.workspace = true
 pyla-transform.workspace = true
 pyla-validate.workspace = true
+serde.workspace = true

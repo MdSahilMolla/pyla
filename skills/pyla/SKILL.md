@@ -15,7 +15,9 @@ arbitrary semantic equivalence.
 2. Create a dedicated worktree with `pyla_worktree(action="create")` before
    autonomous edits.
 3. Generate a migration plan or candidate with `pyla_migrate` or
-   `pyla_optimize`.
+   `pyla_optimize`. For refactors, preview with `pyla_refactor_rename` or
+   `pyla_refactor_move` (`dryRun` defaults to true) and read the diff and
+   warnings before applying.
 4. Apply changes only in the worktree.
 5. Run `pyla_validate` with the target language toolchain.
 6. Run `pyla_compare` when source and candidate behavior can be exercised.
@@ -43,6 +45,9 @@ arbitrary semantic equivalence.
 | Compile/check a candidate | `pyla_validate` |
 | Compare source/candidate outputs | `pyla_compare` |
 | Isolate autonomous work | `pyla_worktree` |
+| Rename a function project-wide | `pyla_refactor_rename` (`worktree` + `branch` to isolate) |
+| Move a function between files | `pyla_refactor_move` (needs `approve: true`) |
+| Inspect or revert applied change sets | `pyla_history`, `pyla_undo` |
 
 Prefer JSON tool results and preserve them in the task report. Never claim a
 change is flawless; state exactly which checks passed and which behavior is

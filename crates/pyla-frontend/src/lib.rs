@@ -1,5 +1,10 @@
-use pyla_ir::{Function, NodeKind, Parameter, Program, SourceLocation, TypeKind};
+#[cfg(test)]
+use pyla_ir::TypeKind;
+use pyla_ir::{Program, SourceLocation};
+
+mod signatures;
 use serde::{Deserialize, Serialize};
+pub use signatures::{cpp_type_kind, python_type_kind, rust_type_kind};
 use std::{fmt, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,135 +86,6 @@ pub struct RustAdapter;
 pub struct CppAdapter;
 pub struct PythonAdapter;
 
-fn parse_functions(source: &str, path: &Path, language: &str, marker: &str) -> Program {
-    let mut program = Program::new(language, path.to_path_buf(), source.len());
-    for (line_no, line) in source.lines().enumerate() {
-        let Some(start) = line.find(marker) else {
-            continue;
-        };
-        let rest = &line[start + marker.len()..];
-        let name: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if name.is_empty() {
-            continue;
-        }
-        let location = SourceLocation {
-            file: path.to_path_buf(),
-            start: line_no + 1,
-            end: line_no + 1,
-        };
-        program.nodes.push(NodeKind::Function(Function {
-            name,
-            parameters: Vec::<Parameter>::new(),
-            return_type: TypeKind::Unknown,
-            location,
-        }));
-    }
-    program
-}
-
-fn parse_cpp_functions(source: &str, path: &Path) -> Program {
-    let mut program = Program::new("C++", path.to_path_buf(), source.len());
-    for (line_no, line) in source.lines().enumerate() {
-        let Some(open) = line.find('(') else { continue };
-        let Some(close) = line[open + 1..].find(')') else {
-            continue;
-        };
-        let close = open + 1 + close;
-        let prefix = line[..open].trim_end();
-        let name: String = prefix
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if name.is_empty()
-            || matches!(
-                name.as_str(),
-                "if" | "for" | "while" | "switch" | "catch" | "sizeof"
-            )
-        {
-            continue;
-        }
-        let name_start = prefix.len().saturating_sub(name.len());
-        let return_type = prefix[..name_start].trim();
-        let return_type = return_type
-            .rfind(char::is_whitespace)
-            .filter(|separator| return_type[*separator + 1..].contains("::"))
-            .map(|separator| return_type[..separator].trim())
-            .unwrap_or(return_type);
-        let parameters = line[open + 1..close]
-            .split(',')
-            .enumerate()
-            .filter_map(|(index, parameter)| {
-                let parameter = parameter.split('=').next().unwrap_or_default().trim();
-                if parameter.is_empty() || parameter == "void" {
-                    return None;
-                }
-                let mut tokens = parameter.split_whitespace();
-                let last = tokens.next_back().unwrap_or_default();
-                let name = if last.chars().all(|character| {
-                    character.is_alphanumeric() || character == '_' || character == '*'
-                }) && last
-                    .chars()
-                    .any(|character| character.is_alphabetic() || character == '_')
-                {
-                    last.trim_start_matches('*').to_owned()
-                } else {
-                    format!("arg{index}")
-                };
-                let type_text = parameter
-                    .strip_suffix(last)
-                    .unwrap_or(parameter)
-                    .trim()
-                    .trim_end_matches('&')
-                    .trim();
-                Some(Parameter {
-                    name,
-                    ty: cpp_type_kind(type_text),
-                })
-            })
-            .collect();
-        program.nodes.push(NodeKind::Function(Function {
-            name,
-            parameters,
-            return_type: cpp_type_kind(return_type),
-            location: SourceLocation {
-                file: path.to_path_buf(),
-                start: line_no + 1,
-                end: line_no + 1,
-            },
-        }));
-    }
-    program
-}
-
-fn cpp_type_kind(type_text: &str) -> TypeKind {
-    let is_char_pointer = type_text.contains("char") && type_text.contains('*');
-    let normalized = type_text
-        .replace("const", "")
-        .replace(['&', '*'], "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    match normalized.as_str() {
-        "" => TypeKind::Unknown,
-        "void" => TypeKind::Void,
-        "bool" => TypeKind::Boolean,
-        "float" | "double" => TypeKind::Float,
-        "std::string" | "string" => TypeKind::String,
-        "char" if is_char_pointer => TypeKind::String,
-        "char" | "short" | "int" | "long" | "long long" | "unsigned" | "unsigned int"
-        | "unsigned long" | "size_t" => TypeKind::Integer,
-        other => TypeKind::Custom(other.to_owned()),
-    }
-}
-
 fn structural_diagnostics(source: &str, program: &Program, language: &str) -> Vec<Diagnostic> {
     let mut result = Vec::new();
     let braces = source.chars().fold(0i32, |count, c| {
@@ -259,7 +135,7 @@ impl LanguageAdapter for RustAdapter {
         &["rs"]
     }
     fn parse(&self, source: &str, path: &Path) -> Result<Program, FrontendError> {
-        Ok(parse_functions(source, path, "Rust", "fn "))
+        Ok(signatures::parse_rust(source, path))
     }
     fn analyze(&self, source: &str, program: &Program) -> Vec<Diagnostic> {
         structural_diagnostics(source, program, "RUST")
@@ -274,7 +150,7 @@ impl LanguageAdapter for CppAdapter {
         &["c", "cc", "cpp", "cxx", "h", "hpp"]
     }
     fn parse(&self, source: &str, path: &Path) -> Result<Program, FrontendError> {
-        Ok(parse_cpp_functions(source, path))
+        Ok(signatures::parse_cpp(source, path))
     }
     fn analyze(&self, source: &str, program: &Program) -> Vec<Diagnostic> {
         structural_diagnostics(source, program, "CPP")
@@ -289,31 +165,7 @@ impl LanguageAdapter for PythonAdapter {
         &["py", "pyw"]
     }
     fn parse(&self, source: &str, path: &Path) -> Result<Program, FrontendError> {
-        let mut program = Program::new("Python", path.to_path_buf(), source.len());
-        for (line_no, line) in source.lines().enumerate() {
-            let trimmed = line.trim_start();
-            let Some(rest) = trimmed.strip_prefix("def ") else {
-                continue;
-            };
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if name.is_empty() {
-                continue;
-            }
-            program.nodes.push(NodeKind::Function(Function {
-                name,
-                parameters: Vec::new(),
-                return_type: TypeKind::Unknown,
-                location: SourceLocation {
-                    file: path.to_path_buf(),
-                    start: line_no + 1,
-                    end: line_no + 1,
-                },
-            }));
-        }
-        Ok(program)
+        Ok(signatures::parse_python(source, path))
     }
     fn analyze(&self, source: &str, program: &Program) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
